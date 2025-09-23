@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import Product, CartItem, Cart, WishlistItem, Order, OrderItem
-
+import re
 User = get_user_model()
 
 class UserSerializer(serializers.ModelSerializer):
@@ -10,15 +10,34 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ("id", "username", "email")
 
 class RegisterSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True)
+    password = serializers.CharField(write_only=True, min_length=8)
+    email = serializers.CharField(required=True)
 
     class Meta:
         model = User
-        fields = ("id","username","email","password")
+        fields = ['username', 'email', 'password']
+
+    def validate_email(self, value):
+        # Practical email regex
+        email_regex = r'^[a-zA-Z0-9]+[a-zA-Z0-9._+-]*@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}$'
+        
+        if not re.match(email_regex, value):
+            raise serializers.ValidationError("Enter a valid email address")
+        return value
+
+    def validate_password(self, value):
+        if not any(c.isdigit() for c in value):
+            raise serializers.ValidationError("Password must contain at least one number")
+        if not any(c.isalpha() for c in value):
+            raise serializers.ValidationError("Password must contain at least one letter")
+        return value
 
     def create(self, validated_data):
-        user = User(username=validated_data["username"], email=validated_data.get("email"))
-        user.set_password(validated_data["password"])
+        user = User(
+            username=validated_data['username'],  # allow duplicates
+            email=validated_data['email']
+        )
+        user.set_password(validated_data['password'])
         user.save()
         return user
 
