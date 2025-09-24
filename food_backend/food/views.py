@@ -1,15 +1,23 @@
 from rest_framework import viewsets, generics, permissions, status
+from django.conf import settings
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
-from django.shortcuts import get_object_or_404
+from django.shortcuts import render, get_object_or_404
+from rest_framework.views import APIView
 from .models import Product, Cart, CartItem, WishlistItem, Order, OrderItem
 from .serializers import (
     ProductSerializer, CartSerializer, CartItemSerializer,
-    WishlistSerializer, OrderSerializer, RegisterSerializer
+    WishlistSerializer, OrderSerializer, RegisterSerializer, UserSerializer
 )
+import razorpay
+from django.views.decorators.csrf import csrf_exempt
 
-# ------------------- Helper function -------------------
+
+client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+
+
+# ------------------- Response Format-------------------
 def api_response(success=True, message="", data=None, status_code=200):
     return Response({
         "success": success,
@@ -36,6 +44,15 @@ class RegisterView(generics.CreateAPIView):
         return api_response(True, "User registered successfully", data, status_code=201)
 
 
+# ------------------- PROFILE -------------------
+class UserProfileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        serializer = UserSerializer(request.user)
+        return api_response(True,"User Profile",serializer.data,status_code=200)
+    
+         
 # ------------------- PRODUCT -------------------
 class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.all()
@@ -62,7 +79,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        product = serializer.save()
+        serializer.save()
         return api_response(True, "Product created successfully", serializer.data, 201)
 
     def update(self, request, *args, **kwargs):
@@ -101,7 +118,7 @@ def add_to_cart(request):
 
     product = get_object_or_404(Product, pk=product_id)
     cart, _ = Cart.objects.get_or_create(user=request.user)
-    cart_item, created = CartItem.objects.get_or_create(
+    cart_item, _ = CartItem.objects.get_or_create(
         cart=cart, product=product, defaults={"qty": 0}
     )
 
@@ -136,7 +153,7 @@ def update_cart_item(request, item_id):
 
     cart_item.qty = qty
     cart_item.save()
-    return api_response(True, "Cart item updated", {"qty": cart_item.qty})
+    return api_response(True, "Cart item updated", {"qty": cart_item.qty},200)
 
 
 # ------------------- WISHLIST -------------------
@@ -157,7 +174,7 @@ def add_to_wishlist(request):
 def view_wishlist(request):
     wishlist_items = WishlistItem.objects.filter(user=request.user)
     serializer = WishlistSerializer(wishlist_items, many=True)
-    return api_response(True, "Wishlist retrieved successfully", serializer.data)
+    return api_response(True, "Wishlist retrieved successfully", serializer.data,200)
 
 
 @api_view(["POST"])
@@ -185,25 +202,102 @@ def create_order(request):
         return api_response(False, "Cart is empty", None, 400)
 
     total = sum(item.product.price * item.qty for item in cart.items.select_related("product"))
+
+    # Inventory check
     for item in cart.items.all():
         if item.qty > item.product.inventory:
-            return api_response(False, f"Not enough inventory for {item.product.title}",
-                                {"product_id": item.product.id, "available": item.product.inventory}, 400)
+            return api_response(
+                False,
+                f"Not enough inventory for {item.product.title}",
+                {"product_id": item.product.id, "available": item.product.inventory},
+                400
+            )
 
-    order = Order.objects.create(user=request.user, total_amount=total, status="PENDING")
+    # Create Razorpay order
+    amount_paise = int(total * 100)
+    razorpay_order = client.order.create({
+        "amount": amount_paise,
+        "currency": "INR",
+        "payment_capture": "1"
+    })
+
+    # Save order in DB
+    order = Order.objects.create(
+        user=request.user,
+        total_amount=total,
+        status="PENDING",
+        razorpay_order_id=razorpay_order["id"]   # ✅ FIXED
+    )
+
+    # Save order items
     for item in cart.items.all():
-        OrderItem.objects.create(order=order, product=item.product,
-                                 qty=item.qty, price_at_purchase=item.product.price)
+        OrderItem.objects.create(
+            order=order,
+            product=item.product,
+            qty=item.qty,
+            price_at_purchase=item.product.price
+        )
         item.product.inventory -= item.qty
         item.product.save()
     cart.items.all().delete()
 
-    return api_response(True, "Order created successfully", {"order_id": order.id}, 201)
+    return api_response(True, "Order created successfully", {
+        "order_id": order.id,
+        "razorpay_order_id": razorpay_order["id"],  # ✅ consistent
+        "amount": amount_paise,
+        "currency": "INR",
+        "key": settings.RAZORPAY_KEY_ID
+    }, 201)
 
 
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def verify_payment(request):
+    data = request.data
+    razorpay_order_id = data.get("razorpay_order_id")
+    razorpay_payment_id = data.get("razorpay_payment_id")
+    razorpay_signature = data.get("razorpay_signature")
+
+    print("🔔 Razorpay Payment Data Received:")
+    print(f"Order ID: {razorpay_order_id}")
+    print(f"Payment ID: {razorpay_payment_id}")
+    print(f"Signature: {razorpay_signature}")
+
+    # Generate signature to verify
+    import hmac, hashlib
+    generated_signature = hmac.new(
+        key=bytes(settings.RAZORPAY_KEY_SECRET, "utf-8"),
+        msg=bytes(razorpay_order_id + "|" + razorpay_payment_id, "utf-8"),
+        digestmod=hashlib.sha256
+    ).hexdigest()
+
+    if generated_signature == razorpay_signature:
+        try:
+            order = Order.objects.get(razorpay_order_id=razorpay_order_id)  # ✅ lookup by order_id
+            order.razorpay_payment_id = razorpay_payment_id                # ✅ save payment_id
+            order.status = "PAID"
+            order.save()
+            print(f"✅ Payment verified for Order #{order.id}")
+            return api_response(True, "Payment verified successfully", {"order_id": order.id})
+        except Order.DoesNotExist:
+            print("❌ Order not found")
+            return api_response(False, "Order not found", None, 404)
+    else:
+        print("❌ Payment verification failed: signature mismatch")
+        return api_response(False, "Payment verification failed", None, 400)
+
+
+
+
+# ------------------- ORDER VIEWSET -------------------
 class OrderViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
     serializer_class = OrderSerializer
+
+    def get_queryset(self):
+        return Order.objects.filter(user=self.request.user).order_by("-created_at")
 
     def list(self, request, *args, **kwargs):
         queryset = self.get_queryset()
@@ -215,5 +309,26 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
         serializer = self.get_serializer(instance)
         return api_response(True, "Order details retrieved", serializer.data)
 
-    def get_queryset(self):
-        return Order.objects.filter(user=self.request.user).order_by("-created_at")
+
+def checkout_page(request, order_id):
+    order = get_object_or_404(Order, id=order_id)
+
+    # Create Razorpay order
+    razorpay_order = client.order.create({
+        "amount": int(order.total_amount * 100),  # amount in paise
+        "currency": "INR",
+        "payment_capture": "1"
+    })
+
+    order.razorpay_order_id = razorpay_order["id"]   # ✅ FIXED (not payment_id)
+    order.save()
+
+    context = {
+        "razorpay_key": settings.RAZORPAY_KEY_ID,
+        "amount": int(order.total_amount * 100),
+        "order_id": order.id,
+        "razorpay_order_id": razorpay_order["id"],
+        "order_total": order.total_amount,
+    }
+    return render(request, "checkout.html", context)
+

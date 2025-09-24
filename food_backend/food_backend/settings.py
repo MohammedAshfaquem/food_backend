@@ -55,6 +55,10 @@ REST_FRAMEWORK = {
     ],
 }
 
+
+RAZORPAY_KEY_ID = "rzp_test_RL03zttuaoFcCp"
+RAZORPAY_KEY_SECRET = "j1yZ4qFSSgTKZonCT6g6BN9o"
+
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
