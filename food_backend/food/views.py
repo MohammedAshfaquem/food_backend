@@ -12,12 +12,14 @@ from .serializers import (
 )
 import razorpay
 from django.views.decorators.csrf import csrf_exempt
+import hmac, hashlib
+
+
 
 
 client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
 
 
-# ------------------- Response Format-------------------
 def api_response(success=True, message="", data=None, status_code=200):
     return Response({
         "success": success,
@@ -26,15 +28,13 @@ def api_response(success=True, message="", data=None, status_code=200):
         "status_code": status_code
     }, status=status_code)
 
-
-# ------------------- REGISTER -------------------
 class RegisterView(generics.CreateAPIView):
     permission_classes = [AllowAny]
     serializer_class = RegisterSerializer
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        serializer.is_valid(raise_exception=True) 
         user = serializer.save()
         data = {
             "id": user.id,
@@ -43,8 +43,6 @@ class RegisterView(generics.CreateAPIView):
         }
         return api_response(True, "User registered successfully", data, status_code=201)
 
-
-# ------------------- PROFILE -------------------
 class UserProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -52,13 +50,12 @@ class UserProfileView(APIView):
         serializer = UserSerializer(request.user)
         return api_response(True,"User Profile",serializer.data,status_code=200)
     
-         
-# ------------------- PRODUCT -------------------
+       
 class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.all()
     serializer_class = ProductSerializer
-    lookup_field = "slug"
-
+    lookup_field = "slug" 
+    
     def get_permissions(self):
         if self.action in ["create", "update", "partial_update", "destroy"]:
             permission_classes = [permissions.IsAdminUser]
@@ -69,7 +66,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     def list(self, request, *args, **kwargs):
         qs = self.get_queryset()
         serializer = self.get_serializer(qs, many=True)
-        return api_response(True, "Products retrieved", serializer.data)
+        return api_response(True, "Products retrieved", serializer.data,200)
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -132,7 +129,8 @@ def add_to_cart(request):
     cart_item.qty = total_qty
     cart_item.save()
     return api_response(True, "Product added to cart",
-                        {"product_id": product.id, "qty": cart_item.qty})
+                        {"product_id": product.id, "qty": cart_item.qty},200)
+
 
 
 @api_view(["POST"])
@@ -156,7 +154,19 @@ def update_cart_item(request, item_id):
     return api_response(True, "Cart item updated", {"qty": cart_item.qty},200)
 
 
-# ------------------- WISHLIST -------------------
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def delete_cart_item(request, item_id):
+    try:
+        cart_item = CartItem.objects.get(id=item_id, cart__user=request.user)
+        cart_item.delete()
+        return api_response(True, "Item removed from cart successfully", None)
+    except CartItem.DoesNotExist:
+        return api_response(False, "Cart item not found", None, 404)
+
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def add_to_wishlist(request):
@@ -169,12 +179,15 @@ def add_to_wishlist(request):
     return api_response(False, "Already in wishlist", {"product_id": product_id}, 400)
 
 
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def view_wishlist(request):
     wishlist_items = WishlistItem.objects.filter(user=request.user)
     serializer = WishlistSerializer(wishlist_items, many=True)
     return api_response(True, "Wishlist retrieved successfully", serializer.data,200)
+
+
 
 
 @api_view(["POST"])
@@ -190,7 +203,17 @@ def move_wishlist_to_cart(request):
         cart_item.qty += 1
         cart_item.save()
     wishlist_item.delete()
-    return api_response(True, "Moved to cart", {"product_id": product_id})
+    return api_response(True, "Moved to cart", {"product_id": product_id},200)
+
+
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def delete_wishlist_item(request, product_id):
+    wishlist_item = get_object_or_404(WishlistItem, user=request.user, product_id=product_id)
+    wishlist_item.delete()
+    return api_response(True, "Wishlist item removed successfully", None,200)
 
 
 # ------------------- ORDER -------------------
@@ -203,7 +226,7 @@ def create_order(request):
 
     total = sum(item.product.price * item.qty for item in cart.items.select_related("product"))
 
-    # Inventory check
+
     for item in cart.items.all():
         if item.qty > item.product.inventory:
             return api_response(
@@ -213,7 +236,6 @@ def create_order(request):
                 400
             )
 
-    # Create Razorpay order
     amount_paise = int(total * 100)
     razorpay_order = client.order.create({
         "amount": amount_paise,
@@ -221,15 +243,13 @@ def create_order(request):
         "payment_capture": "1"
     })
 
-    # Save order in DB
     order = Order.objects.create(
         user=request.user,
         total_amount=total,
         status="PENDING",
-        razorpay_order_id=razorpay_order["id"]   # ✅ FIXED
+        razorpay_order_id=razorpay_order["id"]
     )
 
-    # Save order items
     for item in cart.items.all():
         OrderItem.objects.create(
             order=order,
@@ -243,11 +263,36 @@ def create_order(request):
 
     return api_response(True, "Order created successfully", {
         "order_id": order.id,
-        "razorpay_order_id": razorpay_order["id"],  # ✅ consistent
+        "razorpay_order_id": razorpay_order["id"],
         "amount": amount_paise,
         "currency": "INR",
         "key": settings.RAZORPAY_KEY_ID
     }, 201)
+    
+    
+    
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def cancel_order(request, order_id):
+    order = get_object_or_404(Order, id=order_id, user=request.user)
+
+    if order.status == "PAID":
+        return api_response(False, "Cannot cancel a paid order", None, 400)
+
+    if order.status == "CANCELLED":
+        return api_response(False, "Order already cancelled", None, 400)
+
+    order.status = "CANCELLED"
+    order.save()
+
+
+    for item in order.items.all():
+        product = item.product
+        product.inventory += item.qty
+        product.save()
+
+    return api_response(True, "Order cancelled successfully", {"order_id": order.id},200)
 
 
 
@@ -260,13 +305,6 @@ def verify_payment(request):
     razorpay_payment_id = data.get("razorpay_payment_id")
     razorpay_signature = data.get("razorpay_signature")
 
-    print("🔔 Razorpay Payment Data Received:")
-    print(f"Order ID: {razorpay_order_id}")
-    print(f"Payment ID: {razorpay_payment_id}")
-    print(f"Signature: {razorpay_signature}")
-
-    # Generate signature to verify
-    import hmac, hashlib
     generated_signature = hmac.new(
         key=bytes(settings.RAZORPAY_KEY_SECRET, "utf-8"),
         msg=bytes(razorpay_order_id + "|" + razorpay_payment_id, "utf-8"),
@@ -275,20 +313,18 @@ def verify_payment(request):
 
     if generated_signature == razorpay_signature:
         try:
-            order = Order.objects.get(razorpay_order_id=razorpay_order_id)  # ✅ lookup by order_id
-            order.razorpay_payment_id = razorpay_payment_id                # ✅ save payment_id
+            order = Order.objects.get(razorpay_order_id=razorpay_order_id) 
+            order.razorpay_payment_id = razorpay_payment_id                
             order.status = "PAID"
             order.save()
-            print(f"✅ Payment verified for Order #{order.id}")
+            print(f"Payment verified for Order #{order.id}")
             return api_response(True, "Payment verified successfully", {"order_id": order.id})
         except Order.DoesNotExist:
-            print("❌ Order not found")
+            print("Order not found")
             return api_response(False, "Order not found", None, 404)
     else:
-        print("❌ Payment verification failed: signature mismatch")
+        print("Payment verification failed: signature mismatch")
         return api_response(False, "Payment verification failed", None, 400)
-
-
 
 
 # ------------------- ORDER VIEWSET -------------------
@@ -302,7 +338,7 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
     def list(self, request, *args, **kwargs):
         queryset = self.get_queryset()
         serializer = self.get_serializer(queryset, many=True)
-        return api_response(True, "Orders retrieved successfully", serializer.data)
+        return api_response(True, "Orders retrieved successfully", serializer.data,200)
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -312,17 +348,16 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
 
 def checkout_page(request, order_id):
     order = get_object_or_404(Order, id=order_id)
-
-    # Create Razorpay order
     razorpay_order = client.order.create({
-        "amount": int(order.total_amount * 100),  # amount in paise
+        "amount": int(order.total_amount * 100),
         "currency": "INR",
         "payment_capture": "1"
     })
-
-    order.razorpay_order_id = razorpay_order["id"]   # ✅ FIXED (not payment_id)
+    order.razorpay_order_id = razorpay_order["id"]
     order.save()
-
+    
+    
+    
     context = {
         "razorpay_key": settings.RAZORPAY_KEY_ID,
         "amount": int(order.total_amount * 100),

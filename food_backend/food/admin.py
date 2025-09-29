@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Product, Cart, CartItem, WishlistItem, Order, OrderItem
+from .models import Product, Cart, CartItem,Order, OrderItem ,WishlistItem
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):

@@ -1,6 +1,6 @@
 from django.contrib.auth.models import User
 from django.db import models
-from django.utils import timezone
+
 
 class Product(models.Model):
     title = models.CharField(max_length=200)
@@ -16,7 +16,6 @@ class Product(models.Model):
     def save(self, *args, **kwargs):
         self.in_stock = self.inventory > 0
         super().save(*args, **kwargs)
-
 
 class Cart(models.Model):
     user = models.OneToOneField(User, related_name="cart", on_delete=models.CASCADE)

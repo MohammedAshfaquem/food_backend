@@ -41,9 +41,9 @@ class OrderSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ("id", "created_at", "status", "total_amount",
-                  "stripe_payment_intent", "items")
+        fields = ("id", "created_at", "status", "total_amount", "items")
         read_only_fields = ("created_at", "total_amount", "status")
+
 
 class UserSerializer(serializers.ModelSerializer):
     cart = CartSerializer(read_only=True)
