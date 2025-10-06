@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Product, Cart, CartItem,Order, OrderItem ,WishlistItem
+from .models import Product, Cart, CartItem, Order, OrderItem, WishlistItem
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
@@ -27,10 +27,10 @@ class OrderItemInline(admin.TabularInline):
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
-    list_display = ("id", "user", "status", "total_amount", "created_at")
+    list_display = ("id", "user", "status", "total_amount", "created_at", "name", "email")
     list_filter = ("status", "created_at")
     inlines = [OrderItemInline]
 
 @admin.register(OrderItem)
 class OrderItemAdmin(admin.ModelAdmin):
-    list_display = ("id", "order", "product", "qty", "price_at_purchase")
+    list_display = ("id", "order", "product", "qty", "price")

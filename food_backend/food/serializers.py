@@ -1,23 +1,36 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from .models import Product, CartItem, Cart, WishlistItem, Order, OrderItem
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 import re
 
 class ProductSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
     class Meta:
         model = Product
         fields = ("id", "title", "slug", "description", "price", "inventory",
                   "image", "rating", "in_stock", "created_at")
 
+    def get_image(self, obj):
+        request = self.context.get('request')
+        if obj.image and request:
+            return request.build_absolute_uri(obj.image.url)
+        elif obj.image:
+            return obj.image.url
+        return None
+
 class CartItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
     product_id = serializers.IntegerField(write_only=True)
+
     class Meta:
         model = CartItem
         fields = ("id", "product", "product_id", "qty")
 
 class CartSerializer(serializers.ModelSerializer):
     items = CartItemSerializer(many=True, read_only=True)
+
     class Meta:
         model = Cart
         fields = ("id", "items")
@@ -25,6 +38,7 @@ class CartSerializer(serializers.ModelSerializer):
 class WishlistSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
     product_id = serializers.IntegerField(write_only=True)
+
     class Meta:
         model = WishlistItem
         fields = ("id", "product", "product_id", "added_at")
@@ -34,15 +48,22 @@ class OrderItemSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderItem
-        fields = ("id", "product", "qty", "price_at_purchase")
+        fields = ["id", "product", "qty", "price"]
 
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
 
     class Meta:
         model = Order
-        fields = ("id", "created_at", "status", "total_amount", "items")
-        read_only_fields = ("created_at", "total_amount", "status")
+        fields = [
+            "id", "created_at", "status",
+            "name", "email", "phone",
+            "address", "city", "state", "pincode",
+            "total_amount", "items",
+            "razorpay_order_id", "razorpay_payment_id"  # 👈 add if in model
+        ]
+        read_only_fields = ("created_at", "total_amount", "status",
+                            "razorpay_order_id", "razorpay_payment_id")
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -55,8 +76,8 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ("id", "username", "email", "cart", "orders", "wishlist")
 
 class RegisterSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, min_length=8)
-    email = serializers.CharField(required=True)
+    password = serializers.CharField(write_only=True, min_length=4)
+    email = serializers.EmailField(required=True)
 
     class Meta:
         model = User
@@ -66,6 +87,8 @@ class RegisterSerializer(serializers.ModelSerializer):
         email_regex = r'^[a-zA-Z0-9]+[a-zA-Z0-9._+-]*@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}$'
         if not re.match(email_regex, value):
             raise serializers.ValidationError("Enter a valid email address")
+        if User.objects.filter(email=value).exists():
+            raise serializers.ValidationError("Email is already registered")
         return value
 
     def validate_password(self, value):
@@ -76,10 +99,29 @@ class RegisterSerializer(serializers.ModelSerializer):
         return value
 
     def create(self, validated_data):
-        user = User(
-            username=validated_data['username'],
-            email=validated_data['email']
-        )
+        user = User(username=validated_data['username'], email=validated_data['email'])
         user.set_password(validated_data['password'])
         user.save()
         return user
+
+class MyTokenObtainPairSerializer(TokenObtainPairSerializer):
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['username'] = user.username
+        return token
+
+    def validate(self, attrs):
+        data = super().validate(attrs)
+        data['username'] = self.user.username
+        data['email'] = self.user.email
+        # Include useful user flags for the frontend to direct users appropriately
+        data['id'] = self.user.id
+        data['is_staff'] = self.user.is_staff
+        data['is_superuser'] = self.user.is_superuser
+        return data
+
+class AdminUserSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'username', 'email', 'is_staff', 'is_active']
