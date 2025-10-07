@@ -11,6 +11,8 @@ import razorpay
 import hmac, hashlib
 from django.db import transaction
 from decimal import Decimal, InvalidOperation
+from rest_framework.parsers import MultiPartParser, FormParser
+
 
 from .models import Product, Cart, CartItem, WishlistItem, Order, OrderItem
 from .serializers import (
@@ -65,16 +67,19 @@ class UserDetailView(generics.RetrieveAPIView):
 
 # ----------------- PRODUCTS -----------------
 class ProductViewSet(viewsets.ModelViewSet):
-    queryset = Product.objects.all()
+    queryset = Product.objects.all().order_by('-created_at')
     serializer_class = ProductSerializer
-    lookup_field = "slug"
+    parser_classes = [MultiPartParser, FormParser]
+    permission_classes = [permissions.IsAdminUser]
 
-    def get_permissions(self):
-        if self.action in ["create", "update", "partial_update", "destroy"]:
-            permission_classes = [permissions.IsAdminUser]
-        else:
-            permission_classes = [AllowAny]
-        return [p() for p in permission_classes]
+    def perform_create(self, serializer):
+        serializer.save()
+
+    def perform_update(self, serializer):
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        instance.delete()
 
 
 # ----------------- CART -----------------
@@ -385,10 +390,11 @@ def admin_list_users(request):
 def admin_user_detail(request, user_id):
     try:
         user = User.objects.get(id=user_id)
-        serializer = AdminUserSerializer(user)
+        serializer = AdminUserSerializer(user, context={"request": request})
         return api_response(True, "User details retrieved successfully", serializer.data, 200)
     except User.DoesNotExist:
         return api_response(False, "User not found", None, 404)
+
 
 
 @api_view(["GET"])
@@ -483,3 +489,41 @@ def admin_most_wishlisted_products(request):
         })
 
     return api_response(True, "Most wishlisted products", response_data, 200)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAdminUser])
+def top_favorited_products(request):
+    """
+    Returns top 6 products that are most added to wishlists by users.
+    """
+    # Aggregate count of wishlist entries per product
+    product_counts = (
+        WishlistItem.objects
+        .values("product")
+        .annotate(favorites_count=Count("id"))
+        .order_by("-favorites_count")[:6]
+    )
+
+    # Fetch product details
+    product_ids = [row["product"] for row in product_counts]
+    products = Product.objects.filter(id__in=product_ids)
+
+    # Map product id to product object
+    product_map = {p.id: p for p in products}
+
+    # Build response preserving top order
+    response_data = []
+    for row in product_counts:
+        product = product_map.get(row["product"])
+        if product:
+            response_data.append({
+                "id": product.id,
+                "title": product.title,
+                "image": product.image.url if getattr(product.image, 'url', None) else None,
+                "favorites_count": row["favorites_count"],
+            })
+
+    return api_response(True, "Top favorited products retrieved", response_data, 200)
+
+

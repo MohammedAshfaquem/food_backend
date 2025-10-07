@@ -28,6 +28,7 @@ from .views import (
     verify_razorpay_payment,
     admin_update_order_status,
     MyTokenObtainPairView,
+    top_favorited_products
 )
 
 router = DefaultRouter()
@@ -69,6 +70,7 @@ urlpatterns = [
     path("admin/reports/products-purchased/", total_products_purchased, name="admin-products-purchased"),
     path("admin/reports/total-revenue/", total_revenue, name="admin-total-revenue"),
     path("admin/reports/most-wishlisted/", admin_most_wishlisted_products, name="admin-most-wishlisted"),
+    path("admin/reports/top-favorites/", top_favorited_products, name="admin-top-favorites"),
     path("admin/orders/<int:order_id>/status/", admin_update_order_status, name="admin-update-order-status"),
 
     # 💳 Razorpay

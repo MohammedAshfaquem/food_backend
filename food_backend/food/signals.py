@@ -7,3 +7,5 @@ from .models import Cart
 def create_cart_for_user(sender, instance, created, **kwargs):
     if created:
         Cart.objects.create(user=instance)
+        
+

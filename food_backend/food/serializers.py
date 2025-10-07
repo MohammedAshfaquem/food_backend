@@ -3,22 +3,31 @@ from django.contrib.auth.models import User
 from .models import Product, CartItem, Cart, WishlistItem, Order, OrderItem
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 import re
+from django.utils.text import slugify
+
 
 class ProductSerializer(serializers.ModelSerializer):
-    image = serializers.SerializerMethodField()
+    image = serializers.ImageField(required=True)
 
     class Meta:
         model = Product
-        fields = ("id", "title", "slug", "description", "price", "inventory",
-                  "image", "rating", "in_stock", "created_at")
+        fields = (
+            "id", "title", "slug", "description", "price",
+            "inventory", "image", "rating", "in_stock", "created_at"
+        )
+        read_only_fields = ("slug", "in_stock", "created_at")
 
-    def get_image(self, obj):
-        request = self.context.get('request')
-        if obj.image and request:
-            return request.build_absolute_uri(obj.image.url)
-        elif obj.image:
-            return obj.image.url
-        return None
+    def create(self, validated_data):
+        validated_data["slug"] = slugify(validated_data.get("title", ""))
+        return super().create(validated_data)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        if instance.image:
+            data["image"] = request.build_absolute_uri(instance.image.url) if request else instance.image.url
+        return data
+
 
 class CartItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
@@ -122,6 +131,11 @@ class MyTokenObtainPairSerializer(TokenObtainPairSerializer):
         return data
 
 class AdminUserSerializer(serializers.ModelSerializer):
+    cart = CartSerializer(read_only=True)
+    wishlist = WishlistSerializer(source="wishlistitem_set", many=True, read_only=True)
+    orders = OrderSerializer(many=True, read_only=True)
+
     class Meta:
         model = User
-        fields = ['id', 'username', 'email', 'is_staff', 'is_active']
+        fields = ["id", "username", "email", "is_staff", "is_active", "cart", "wishlist", "orders"]
+
