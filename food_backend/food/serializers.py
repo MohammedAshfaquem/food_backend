@@ -28,7 +28,6 @@ class ProductSerializer(serializers.ModelSerializer):
             data["image"] = request.build_absolute_uri(instance.image.url) if request else instance.image.url
         return data
 
-
 class CartItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
     product_id = serializers.IntegerField(write_only=True)
@@ -37,12 +36,15 @@ class CartItemSerializer(serializers.ModelSerializer):
         model = CartItem
         fields = ("id", "product", "product_id", "qty")
 
+
 class CartSerializer(serializers.ModelSerializer):
     items = CartItemSerializer(many=True, read_only=True)
 
     class Meta:
         model = Cart
         fields = ("id", "items")
+
+
 
 class WishlistSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
@@ -52,12 +54,14 @@ class WishlistSerializer(serializers.ModelSerializer):
         model = WishlistItem
         fields = ("id", "product", "product_id", "added_at")
 
+
 class OrderItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
 
     class Meta:
         model = OrderItem
-        fields = ["id", "product", "qty", "price"]
+        fields = ["id", "product", "qty", "price",'rating']
+
 
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
@@ -69,20 +73,51 @@ class OrderSerializer(serializers.ModelSerializer):
             "name", "email", "phone",
             "address", "city", "state", "pincode",
             "total_amount", "items",
-            "razorpay_order_id", "razorpay_payment_id"  # 👈 add if in model
+            "razorpay_order_id", "razorpay_payment_id"
         ]
         read_only_fields = ("created_at", "total_amount", "status",
                             "razorpay_order_id", "razorpay_payment_id")
+
 
 
 class UserSerializer(serializers.ModelSerializer):
     cart = CartSerializer(read_only=True)
     orders = OrderSerializer(many=True, read_only=True)
     wishlist = WishlistSerializer(source="wishlistitem_set", many=True, read_only=True)
+    isBlock = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ("id", "username", "email", "cart", "orders", "wishlist")
+        fields = ("id", "username", "email", "cart", "orders", "wishlist", "isBlock")
+
+    def get_isBlock(self, obj):
+        return not obj.is_active
+
+
+class AdminUserSerializer(serializers.ModelSerializer):
+    cart = CartSerializer(read_only=True)
+    wishlist = WishlistSerializer(many=True, read_only=True)  # use related_name if set
+    orders = OrderSerializer(many=True, read_only=True)       # no source needed
+    isBlock = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "username",
+            "email",
+            "is_staff",
+            "is_active",
+            "isBlock",
+            "cart",
+            "wishlist",
+            "orders",
+        ]
+
+    def get_isBlock(self, obj):
+        return not obj.is_active
+
+
 
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=4)
@@ -113,6 +148,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         user.save()
         return user
 
+
 class MyTokenObtainPairSerializer(TokenObtainPairSerializer):
     @classmethod
     def get_token(cls, user):
@@ -122,20 +158,20 @@ class MyTokenObtainPairSerializer(TokenObtainPairSerializer):
 
     def validate(self, attrs):
         data = super().validate(attrs)
-        data['username'] = self.user.username
-        data['email'] = self.user.email
-        # Include useful user flags for the frontend to direct users appropriately
-        data['id'] = self.user.id
-        data['is_staff'] = self.user.is_staff
-        data['is_superuser'] = self.user.is_superuser
+        user = self.user
+
+        if not user.is_active:
+            raise serializers.ValidationError(
+                {"detail": "Your account has been blocked. Please contact admin."}
+            )
+
+        data.update({
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser
+        })
+
         return data
-
-class AdminUserSerializer(serializers.ModelSerializer):
-    cart = CartSerializer(read_only=True)
-    wishlist = WishlistSerializer(source="wishlistitem_set", many=True, read_only=True)
-    orders = OrderSerializer(many=True, read_only=True)
-
-    class Meta:
-        model = User
-        fields = ["id", "username", "email", "is_staff", "is_active", "cart", "wishlist", "orders"]
 

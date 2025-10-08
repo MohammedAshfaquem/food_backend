@@ -3,17 +3,25 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework_simplejwt.views import TokenObtainPairView
 from django.shortcuts import get_object_or_404
 from django.contrib.auth.models import User
 from django.db.models import Sum, Count
 from django.conf import settings
+from django.core.mail import send_mail
+from django.utils.encoding import force_str
+from django.db.models import Count, Sum, F,Avg
+from datetime import datetime, timedelta
+from django.contrib.auth.tokens import default_token_generator
+from django.utils.http import urlsafe_base64_encode,urlsafe_base64_decode
+
+from django.utils.encoding import force_bytes
+from django.views.decorators.csrf import csrf_exempt
+from django.utils.decorators import method_decorator
 import razorpay
 import hmac, hashlib
-from django.db import transaction
 from decimal import Decimal, InvalidOperation
-from rest_framework.parsers import MultiPartParser, FormParser
-
-
 from .models import Product, Cart, CartItem, WishlistItem, Order, OrderItem
 from .serializers import (
     ProductSerializer, CartSerializer, CartItemSerializer,
@@ -21,7 +29,8 @@ from .serializers import (
     UserSerializer, AdminUserSerializer, MyTokenObtainPairSerializer
 )
 
-# ----------------- HELPER -----------------
+
+
 def api_response(success=True, message="", data=None, status_code=200):
     return Response({
         "success": success,
@@ -31,7 +40,6 @@ def api_response(success=True, message="", data=None, status_code=200):
     }, status=status_code)
 
 
-# ----------------- AUTH -----------------
 class RegisterView(generics.CreateAPIView):
     permission_classes = [AllowAny]
     serializer_class = RegisterSerializer
@@ -65,24 +73,20 @@ class UserDetailView(generics.RetrieveAPIView):
     lookup_field = 'id'
 
 
-# ----------------- PRODUCTS -----------------
+class IsAdminOrReadOnly(permissions.BasePermission):
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return request.user and request.user.is_staff
+
+
 class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.all().order_by('-created_at')
     serializer_class = ProductSerializer
     parser_classes = [MultiPartParser, FormParser]
-    permission_classes = [permissions.IsAdminUser]
-
-    def perform_create(self, serializer):
-        serializer.save()
-
-    def perform_update(self, serializer):
-        serializer.save()
-
-    def perform_destroy(self, instance):
-        instance.delete()
+    permission_classes = [IsAdminOrReadOnly]
 
 
-# ----------------- CART -----------------
 class CartView(generics.RetrieveAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = CartSerializer
@@ -148,7 +152,6 @@ def clear_cart(request):
     return api_response(True, "Cart cleared successfully")
 
 
-# ----------------- WISHLIST -----------------
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def add_to_wishlist(request):
@@ -189,7 +192,6 @@ def delete_wishlist_item(request, product_id):
     return api_response(True, "Wishlist item removed successfully", None, 200)
 
 
-# ----------------- RAZORPAY -----------------
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def create_razorpay_order(request):
@@ -236,7 +238,6 @@ def verify_razorpay_payment(request):
     if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature]):
         return api_response(False, "Missing Razorpay parameters", None, 400)
 
-    # 1️⃣ Verify signature
     generated_signature = hmac.new(
         bytes(settings.RAZORPAY_KEY_SECRET, "utf-8"),
         msg=bytes(f"{razorpay_order_id}|{razorpay_payment_id}", "utf-8"),
@@ -246,7 +247,6 @@ def verify_razorpay_payment(request):
     if generated_signature != razorpay_signature:
         return api_response(False, "Invalid Razorpay signature", None, 400)
 
-    # 2️⃣ Save order in database
     try:
         order = Order.objects.create(
             user=user,
@@ -257,7 +257,7 @@ def verify_razorpay_payment(request):
             city=data.get("city", ""),
             state=data.get("state", ""),
             pincode=data.get("pincode", ""),
-            total_amount=Decimal(data.get("amount", 0)),  # amount already in ₹
+            total_amount=Decimal(data.get("amount", 0)),
             razorpay_order_id=razorpay_order_id,
             razorpay_payment_id=razorpay_payment_id,
             status="PENDING"
@@ -278,7 +278,6 @@ def verify_razorpay_payment(request):
         return api_response(False, f"Order creation failed: {str(e)}", None, 500)
 
 
-# ----------------- ORDERS -----------------
 class OrderViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
     serializer_class = OrderSerializer
@@ -292,62 +291,68 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
         return context
 
 
-# ----------------- ADMIN -----------------
 class AdminStatsView(APIView):
     permission_classes = [permissions.IsAdminUser]
 
     def get(self, request):
-        from django.db.models import Count, Sum
-        from datetime import datetime, timedelta
-        
+        year = request.query_params.get("year")
+        if year:
+            year = int(year)
+
         # Basic counts
         total_users = User.objects.count()
         total_products = Product.objects.count()
         total_orders = Order.objects.count()
-        
+
         # Orders by status
         orders_by_status = Order.objects.values('status').annotate(count=Count('id'))
         status_counts = {item['status']: item['count'] for item in orders_by_status}
-        
         pending_orders = status_counts.get('PENDING', 0)
         processing_orders = status_counts.get('PROCESSING', 0)
         delivered_orders = status_counts.get('DELIVERED', 0)
-        
-        # Total revenue from delivered orders
-        total_revenue = Order.objects.filter(status="DELIVERED").aggregate(
-            revenue=Sum('total_amount')
-        )['revenue'] or 0.0
-        
-        # Weekly revenue data for the last 7 days
-        end_date = datetime.now()
-        start_date = end_date - timedelta(days=6)
-        
+
+        # Filter delivered orders by year if provided
+        delivered_orders_qs = OrderItem.objects.filter(order__status="DELIVERED")
+        if year:
+            delivered_orders_qs = delivered_orders_qs.filter(order__created_at__year=year)
+
+        total_revenue = delivered_orders_qs.aggregate(revenue=Sum(F('price') * F('qty')))['revenue'] or 0.0
+
+        # Weekly revenue for selected year
         weekly_revenue = []
-        days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-        
-        for i in range(7):
-            current_date = start_date + timedelta(days=i)
-            day_start = current_date.replace(hour=0, minute=0, second=0, microsecond=0)
-            day_end = day_start + timedelta(days=1)
-            
-            day_revenue = Order.objects.filter(
-                status="DELIVERED",
-                created_at__gte=day_start,
-                created_at__lt=day_end
-            ).aggregate(revenue=Sum('total_amount'))['revenue'] or 0.0
-            
-            weekly_revenue.append({
-                'day': days[current_date.weekday()],
-                'revenue': float(day_revenue)
-            })
-        
-        # Order status distribution for pie chart
+        if year:
+            for week in range(1, 53):  # 52 weeks
+                week_total = delivered_orders_qs.filter(order__created_at__week=week).aggregate(
+                    revenue=Sum(F('price') * F('qty'))
+                )['revenue'] or 0.0
+                weekly_revenue.append({
+                    "day": f"Week {week}",
+                    "revenue": float(week_total)
+                })
+        else:
+            # default last 7 days (keep your old logic)
+            end_date = datetime.now()
+            start_date = end_date - timedelta(days=6)
+            days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+            for i in range(7):
+                current_date = start_date + timedelta(days=i)
+                day_start = current_date.replace(hour=0, minute=0, second=0, microsecond=0)
+                day_end = day_start + timedelta(days=1)
+                day_revenue = delivered_orders_qs.filter(
+                    order__created_at__gte=day_start,
+                    order__created_at__lt=day_end
+                ).aggregate(revenue=Sum(F('price') * F('qty')))['revenue'] or 0.0
+                weekly_revenue.append({
+                    'day': days[current_date.weekday()],
+                    'revenue': float(day_revenue)
+                })
+
         status_data = [
             {'name': 'Pending', 'value': pending_orders},
             {'name': 'Processing', 'value': processing_orders},
             {'name': 'Delivered', 'value': delivered_orders}
         ]
-        
+
         data = {
             "total_users": total_users,
             "total_products": total_products,
@@ -359,15 +364,14 @@ class AdminStatsView(APIView):
             "weekly_revenue": weekly_revenue,
             "status_data": status_data
         }
+
         return api_response(True, "Admin stats retrieved successfully", data, 200)
 
 
 @api_view(["GET"])
 @permission_classes([permissions.IsAdminUser])
 def admin_list_orders(request):
-    """Get all orders for admin with optional status filtering"""
     status_filter = request.query_params.get('status', None)
-    
     orders_query = Order.objects.all().prefetch_related('items__product').order_by('-created_at')
     
     if status_filter and status_filter.upper() in ['PENDING', 'PROCESSING', 'DELIVERED']:
@@ -375,6 +379,24 @@ def admin_list_orders(request):
     
     serializer = OrderSerializer(orders_query, many=True, context={"request": request})
     return api_response(True, "Orders retrieved successfully", serializer.data, 200)
+
+
+@api_view(["PATCH"])
+@permission_classes([permissions.IsAdminUser])
+def toggle_user_block(request, user_id):
+    try:
+        user = User.objects.get(id=user_id)
+    except User.DoesNotExist:
+        return api_response(False, "User not found", None, 404)
+
+    is_block = request.data.get("isBlock")
+    if is_block is None:
+        return api_response(False, "'isBlock' is required", None, 400)
+
+    user.is_active = not is_block
+    user.save()
+
+    return api_response(True, f"User {'blocked' if is_block else 'unblocked'}", {"id": user.id, "isBlock": is_block}, 200)
 
 
 @api_view(["GET"])
@@ -396,7 +418,6 @@ def admin_user_detail(request, user_id):
         return api_response(False, "User not found", None, 404)
 
 
-
 @api_view(["GET"])
 @permission_classes([permissions.IsAdminUser])
 def total_products_purchased(request):
@@ -415,13 +436,9 @@ def total_revenue(request):
     return api_response(True, "Total revenue retrieved", {"total_revenue": total}, 200)
 
 
-# ----------------- ADMIN: ORDER STATUS MANAGEMENT -----------------
 @api_view(["PATCH"])
 @permission_classes([permissions.IsAdminUser])
 def admin_update_order_status(request, order_id):
-    """Allow admins to update an order's status.
-    Expected payload: { "status": "PENDING|PROCESSING|DELIVERED" }
-    """
     order = get_object_or_404(Order, id=order_id)
     new_status = request.data.get("status")
 
@@ -439,65 +456,13 @@ def admin_update_order_status(request, order_id):
     return api_response(True, "Order status updated", serializer.data, 200)
 
 
-# ----------------- JWT -----------------
-from rest_framework_simplejwt.views import TokenObtainPairView
-
 class MyTokenObtainPairView(TokenObtainPairView):
     serializer_class = MyTokenObtainPairSerializer
-
-
-# ----------------- WISHLIST ANALYTICS (ADMIN) -----------------
-@api_view(["GET"])
-@permission_classes([permissions.IsAdminUser])
-def admin_most_wishlisted_products(request):
-    """
-    Returns products sorted by how many users added them to wishlist.
-    Optional query params:
-    - limit: number of items to return (default 10)
-    """
-    try:
-        limit = int(request.query_params.get("limit", 10))
-    except (TypeError, ValueError):
-        limit = 10
-
-    # Aggregate wishlist counts per product
-    product_counts = (
-        WishlistItem.objects
-        .values("product")
-        .annotate(wishlist_count=Count("id"))
-        .order_by("-wishlist_count")[:limit]
-    )
-
-    # Fetch product details in one go
-    product_id_to_count = {row["product"]: row["wishlist_count"] for row in product_counts}
-    products = Product.objects.filter(id__in=product_id_to_count.keys())
-
-    # Build response list preserving ordering by count desc
-    product_map = {p.id: p for p in products}
-    response_data = []
-    for row in product_counts:
-        product_id = row["product"]
-        product = product_map.get(product_id)
-        if not product:
-            continue
-        response_data.append({
-            "product_id": product.id,
-            "title": product.title,
-            "price": str(product.price),
-            "image": product.image.url if getattr(product.image, 'url', None) else None,
-            "wishlist_count": row["wishlist_count"],
-        })
-
-    return api_response(True, "Most wishlisted products", response_data, 200)
 
 
 @api_view(["GET"])
 @permission_classes([permissions.IsAdminUser])
 def top_favorited_products(request):
-    """
-    Returns top 6 products that are most added to wishlists by users.
-    """
-    # Aggregate count of wishlist entries per product
     product_counts = (
         WishlistItem.objects
         .values("product")
@@ -505,14 +470,10 @@ def top_favorited_products(request):
         .order_by("-favorites_count")[:6]
     )
 
-    # Fetch product details
     product_ids = [row["product"] for row in product_counts]
     products = Product.objects.filter(id__in=product_ids)
-
-    # Map product id to product object
     product_map = {p.id: p for p in products}
-
-    # Build response preserving top order
+    
     response_data = []
     for row in product_counts:
         product = product_map.get(row["product"])
@@ -527,3 +488,80 @@ def top_favorited_products(request):
     return api_response(True, "Top favorited products retrieved", response_data, 200)
 
 
+class PasswordResetView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        email = request.data.get("email")
+        if not email:
+            return Response({"error": "Email is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            user = User.objects.get(email=email)
+        except User.DoesNotExist:
+            return Response({"message": "If this email exists, a reset link has been sent."})
+
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+
+        frontend_url = getattr(settings, "FRONTEND_URL", "http://localhost:5174")
+        reset_link = f"{frontend_url}/reset-password/{uid}/{token}"
+
+        send_mail(
+            "Reset Your Password",
+            f"Hi {user.username},\n\nClick below to reset your password:\n{reset_link}\n\nIf you didn’t request this, ignore this email.",
+            settings.DEFAULT_FROM_EMAIL,
+            [user.email],
+            fail_silently=False,
+        )
+
+        return Response({"message": "If this email exists, a reset link has been sent."})
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]  # allow unauthenticated users
+
+    def post(self, request, uidb64, token):
+        try:
+            uid = force_str(urlsafe_base64_decode(uidb64))
+            user = User.objects.get(pk=uid)
+        except (User.DoesNotExist, ValueError, TypeError):
+            return Response({"error": "Invalid user"}, status=400)
+
+        if not default_token_generator.check_token(user, token):
+            return Response({"error": "Invalid or expired token"}, status=400)
+
+        password = request.data.get("password")
+        if not password:
+            return Response({"error": "Password required"}, status=400)
+
+        user.set_password(password)
+        user.save()
+        return Response({"message": "Password reset successful"}, status=200)
+    
+    
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def rate_product(request, order_item_id):
+    try:
+        order_item = OrderItem.objects.get(id=order_item_id, order__user=request.user)
+        if order_item.order.status != "DELIVERED":
+            return Response({"success": False, "message": "Order not delivered yet"}, status=status.HTTP_400_BAD_REQUEST)
+
+        rating = int(request.data.get("rating", 0))
+        if rating < 1 or rating > 5:
+            return Response({"success": False, "message": "Rating must be between 1 and 5"}, status=status.HTTP_400_BAD_REQUEST)
+
+        order_item.rating = rating
+        order_item.save()
+
+        # Update product average rating
+        avg_rating = OrderItem.objects.filter(product=order_item.product, rating__isnull=False).aggregate(avg=Avg('rating'))['avg']
+        order_item.product.rating = avg_rating
+        order_item.product.save()
+
+        return Response({"success": True, "message": "Rating submitted successfully", "avg_rating": avg_rating}, status=status.HTTP_200_OK)
+
+    except OrderItem.DoesNotExist:
+        return Response({"success": False, "message": "Order item not found"}, status=status.HTTP_404_NOT_FOUND)
